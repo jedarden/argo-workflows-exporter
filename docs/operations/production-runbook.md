@@ -18,6 +18,17 @@ The production resources are under
 - The namespace is reconciled by the cluster's namespace ApplicationSet; do
   not add a second hand-written Application for this plain manifest directory.
 
+> **iad-ci is retired (2026-12-07).** It has been unschedulable since
+> 2026-11-30 and stops for good on 2026-12-08 17:00 CT. CI now runs on Argo
+> Workflows on `ardenone-cluster`, namespace `ci`
+> (`kubectl --server=http://traefik-ardenone-cluster:8001 -n ci get workflows`).
+> This exporter is move-list row 51 in
+> `declarative-config/docs/spot-exit/ci-move-list.md`: **proposed RETIRE, or
+> repoint the poll target to ardenone-cluster's `ci` namespace first**,
+> awaiting operator approval and tracked by `declarat-33d4f455`. Until that
+> lands, the configuration below still names iad-ci and will stop observing
+> anything when iad-ci goes away.
+
 The current production shape polls `iad-ci` through the private
 `kubectl-proxy-iad-ci-egress` service and writes these objects to the
 `dashboard-site` bucket under `argo/data/`:
@@ -41,10 +52,19 @@ Images are semver-tagged as
 immutable semver tag for every release. Never deploy a floating tag or a bare
 commit identifier.
 
-The build workflow is
+The build has **not** been ported to the ardenone-cluster `ci` lane yet
+(move-list row 51: proposed RETIRE, or repoint first, then a `container-build`
+directory-mode route in
+`declarative-config/k8s/ardenone-cluster/argo-events/ci-generic-sensor.yml`
+fed by a Forgejo push webhook to
+`https://webhooks-ardenone-cluster.ardenone.com/ci-push`; see
+`declarative-config/docs/spot-exit/ci-skeleton.md`). Tracked by
+`declarat-33d4f455`. Do not submit to or debug the old iad-ci build.
+
+Historical reference only: the retired iad-ci build workflow was
 `k8s/iad-ci/argo-workflows/argo-workflows-exporter-build-workflowtemplate.yml`
-in `declarative-config`. A push to `main` starts the configured Argo Events
-sensor, which submits that workflow. The workflow:
+in `declarative-config`. A push to `main` started its Argo Events sensor,
+which submitted that workflow. The workflow:
 
 1. clones the Forgejo `main` branch and runs `python -m pytest tests/ -q`;
 2. resolves the release version after tests pass. If the pushed commit
