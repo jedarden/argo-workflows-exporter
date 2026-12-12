@@ -18,19 +18,17 @@ The production resources are under
 - The namespace is reconciled by the cluster's namespace ApplicationSet; do
   not add a second hand-written Application for this plain manifest directory.
 
-> **iad-ci is retired (2026-12-07).** It has been unschedulable since
-> 2026-11-30 and stops for good on 2026-12-08 17:00 CT. CI now runs on Argo
-> Workflows on `ardenone-cluster`, namespace `ci`
-> (`kubectl --server=http://traefik-ardenone-cluster:8001 -n ci get workflows`).
-> This exporter is move-list row 51 in
-> `declarative-config/docs/spot-exit/ci-move-list.md`: **proposed RETIRE, or
-> repoint the poll target to ardenone-cluster's `ci` namespace first**,
-> awaiting operator approval and tracked by `declarat-33d4f455`. Until that
-> lands, the configuration below still names iad-ci and will stop observing
-> anything when iad-ci goes away.
+> **Poll target moved off iad-ci (2026-12-12).** iad-ci was retired with
+> Rackspace Spot (unschedulable 2026-11-30, hard stop 2026-12-08). The
+> operator elected to keep the exporter (move-list row 51 in
+> `declarative-config/docs/spot-exit/ci-move-list.md`) and repoint it at the
+> CI lane it lives on: Argo Workflows on `ardenone-cluster`, namespace `ci`.
+> Inspect it with
+> `kubectl --server=http://traefik-ardenone-cluster:8001 -n ci get workflows`.
+> The retarget is declarative-config commit `0b7857890`.
 
-The current production shape polls `iad-ci` through the private
-`kubectl-proxy-iad-ci-egress` service and writes these objects to the
+The current production shape polls this cluster's `ci` namespace in-cluster
+(with the pod's own ServiceAccount, no proxy) and writes these objects to the
 `dashboard-site` bucket under `argo/data/`:
 
 ```text
@@ -52,14 +50,18 @@ Images are semver-tagged as
 immutable semver tag for every release. Never deploy a floating tag or a bare
 commit identifier.
 
-The build has **not** been ported to the ardenone-cluster `ci` lane yet
-(move-list row 51: proposed RETIRE, or repoint first, then a `container-build`
-directory-mode route in
-`declarative-config/k8s/ardenone-cluster/argo-events/ci-generic-sensor.yml`
-fed by a Forgejo push webhook to
-`https://webhooks-ardenone-cluster.ardenone.com/ci-push`; see
-`declarative-config/docs/spot-exit/ci-skeleton.md`). Tracked by
-`declarat-33d4f455`. Do not submit to or debug the old iad-ci build.
+The build has **not** been ported to the ardenone-cluster `ci` lane yet. The
+planned route is a `container-build` directory-mode catalog row in
+`declarative-config/scripts/ci-generic-images.json` (generating dependencies
+and triggers in `k8s/ardenone-cluster/argo-events/ci-generic-sensor.yml` per
+`docs/spot-exit/ci-skeleton.md`), fed by a Forgejo push webhook to
+`https://webhooks-ardenone-cluster.ardenone.com/ci-push`. As of 2026-12-12
+that route is blocked by the shared sensor's wire-size budget: the sensor's
+`SENSOR_OBJECT` was calibrated after the 2026-12-07 failed-pod incident and
+its regression oracle pins it under 121608 bytes, while the sensor already
+sits at 119744/120000 — no new route fits until the lane compacts the sensor
+or the operator raises the calibrated ceiling. Tracked on `argowf-ce5ea059`
+and `declarat-33d4f455`. Do not submit to or debug the old iad-ci build.
 
 Historical reference only: the retired iad-ci build workflow was
 `k8s/iad-ci/argo-workflows/argo-workflows-exporter-build-workflowtemplate.yml`
@@ -89,9 +91,8 @@ also has `declarative-config`:
 tests/container-packaging/run.sh
 ```
 
-This validates the Deployment and ConfigMap wiring, the S3 secret references,
-the probes, the build workflow, the sensor exclusion that keeps the automatic
-VERSION-bump commit from retriggering a build, and the image's startup health
+This validates the Deployment and ConfigMap wiring, the reader RBAC grant,
+the S3 secret references, the probes, and the image's startup health
 check. It also builds the image locally and verifies its initial `/health`
 response. Set `DECLARATIVE_CONFIG_DIR` if the sibling checkout is not at
 `$HOME/declarative-config`.
@@ -122,8 +123,9 @@ numeric values terminate the process before the health server starts.
 | `LOG_LEVEL` | no | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL` (aliases `WARN` and `FATAL` are accepted). |
 | `VERSION_FILE` | no | `VERSION` | File read at startup and reported in `meta.json`; the image copies the repository `VERSION` file to `/app/VERSION`. |
 
-In production, `CLUSTERS_JSON` contains the `iad-ci` proxy URL and
-`WORKFLOW_NAMESPACE` is `argo-workflows`. The Deployment gets those values
+In production, `CLUSTERS_JSON` is a single local entry,
+`[{"name": "ardenone-cluster"}]`, and `WORKFLOW_NAMESPACE` is `ci`. The
+Deployment gets those values
 through `envFrom` from `argo-workflows-exporter-config`. The other settings
 are explicit `env` entries in `deployment.yml`:
 
@@ -171,8 +173,9 @@ Each `CLUSTERS_JSON` entry chooses exactly one transport:
   rotation is picked up without restarting the pod.
 - With `base_url` present, the entry is proxied. The exporter sends an
   unauthenticated HTTP GET to that URL and does not send a Kubernetes token.
-  The URL must resolve from the pod over the private network path. This is the
-  production mode for `iad-ci`.
+  The URL must resolve from the pod over the private network path. This is
+  how the retired iad-ci target used to be polled; production no longer uses
+  a proxied entry.
 
 The exporter only lists Argo Workflows. The minimum Kubernetes permission is:
 
@@ -190,12 +193,16 @@ ClusterRoleBinding instead. The ServiceAccount must be in the exporter pod's
 namespace and its token automount must remain enabled.
 
 For a proxied entry, grant the same read-only permission to the identity used
-by the proxy in the target cluster. The production `iad-ci` proxy's existing
-`devpod-observer` ClusterRole includes `get`, `list`, and `watch` for
-`argoproj.io/workflows`; the exporter itself has no direct RBAC grant in
-`ardenone-cluster` because it never uses the local API server there. Do not
-add S3 permissions to Kubernetes RBAC and do not broaden the exporter to
-mutate workflows.
+by the proxy in the target cluster.
+
+Production uses the local mode: `k8s/ardenone-cluster/argo-workflows-exporter/
+serviceaccount.yml` defines the `argo-workflows-exporter` ServiceAccount and
+`k8s/ardenone-cluster/ci/argo-workflows-exporter-reader-rbac.yml` binds a
+Role granting `get` and `list` on `argoproj.io/workflows` in `ci` — and
+nothing else — to that account. (Until 2026-12-12 the polled identity was
+instead iad-ci's `devpod-observer` proxy ClusterRole, which also allowed
+`watch`.) Do not add S3 permissions to Kubernetes RBAC and do not broaden
+the exporter to mutate workflows.
 
 ## Health probes and operational checks
 
@@ -224,8 +231,8 @@ For a rollout or incident, inspect the following read-only signals in order:
 3. Current pod logs for configuration errors, proxy failures, S3 failures,
    and the `failure_phase`/`publication` context on failed cycles.
 4. `GET /health`; then confirm a fresh `meta.json` reports the expected
-   version, `iad-ci` as reachable, and matching generation IDs in the sidecar
-   and both Parquet footers.
+   version, `ardenone-cluster` as reachable, and matching generation IDs in
+   the sidecar and both Parquet footers.
 
 ## GitOps deployment procedure
 

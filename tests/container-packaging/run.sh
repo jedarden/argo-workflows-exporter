@@ -1,14 +1,20 @@
 #!/usr/bin/env bash
 # Executable packaging and deployment contract for argo-workflows-exporter.
 #
-# The Deployment, build WorkflowTemplate, and build Sensor are GitOps-owned by
-# the sibling declarative-config checkout, so this test reads those exact files
-# instead of copying a second, drift-prone manifest into this repository. It
-# validates the manifest wiring (including the sensor-exclusion contract that
-# keeps automatic VERSION-bump commits from retriggering builds) and then builds
-# the pinned image from this checkout, starts it with the required runtime
+# The Deployment, ConfigMap, and reader RBAC are GitOps-owned by the sibling
+# declarative-config checkout, so this test reads those exact files instead of
+# copying a second, drift-prone manifest into this repository. It validates the
+# manifest wiring -- the exporter polls this cluster's `ci` namespace with its
+# own in-cluster ServiceAccount since iad-ci was retired -- and then builds the
+# pinned image from this checkout, starts it with the required runtime
 # environment, and checks the documented health endpoint from inside the
 # container.
+#
+# The image build is a container-build directory-mode route in the shared
+# `argo-events/ci-generic-sensor.yml` (catalog row in
+# `scripts/ci-generic-images.json`), not a per-repo WorkflowTemplate, so there
+# is no exporter-specific build workflow to read here; declarative-config's
+# own sensor inventory and budget checks pin that wiring.
 
 set -euo pipefail
 
@@ -17,8 +23,7 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 CONFIG_ROOT="${DECLARATIVE_CONFIG_DIR:-$HOME/declarative-config}"
 MANIFEST="${ARGO_WORKFLOWS_EXPORTER_MANIFEST:-$CONFIG_ROOT/k8s/ardenone-cluster/argo-workflows-exporter/deployment.yml}"
 CONFIGMAP="${ARGO_WORKFLOWS_EXPORTER_CONFIGMAP:-$(dirname "$MANIFEST")/configmap.yml}"
-BUILD_WORKFLOW="${ARGO_WORKFLOWS_EXPORTER_BUILD_WORKFLOW:-$CONFIG_ROOT/k8s/iad-ci/argo-workflows/argo-workflows-exporter-build-workflowtemplate.yml}"
-SENSOR="${ARGO_WORKFLOWS_EXPORTER_SENSOR:-$CONFIG_ROOT/k8s/iad-ci/argo-events/argo-workflows-exporter-sensor.yml}"
+READER_RBAC="${ARGO_WORKFLOWS_EXPORTER_READER_RBAC:-$CONFIG_ROOT/k8s/ardenone-cluster/ci/argo-workflows-exporter-reader-rbac.yml}"
 
 for tool in docker python3; do
     command -v "$tool" >/dev/null 2>&1 || {
@@ -31,7 +36,7 @@ python3 -c 'import yaml' >/dev/null 2>&1 || {
     exit 1
 }
 
-for file in "$MANIFEST" "$CONFIGMAP" "$BUILD_WORKFLOW" "$SENSOR"; do
+for file in "$MANIFEST" "$CONFIGMAP" "$READER_RBAC"; do
     if [ ! -f "$file" ]; then
         echo "FAIL: required GitOps file not found: $file" >&2
         echo "       set DECLARATIVE_CONFIG_DIR or the specific *_MANIFEST override" >&2
@@ -56,12 +61,12 @@ trap cleanup EXIT
 
 echo "=== argo-workflows-exporter packaging contract ==="
 echo "Deployment: $MANIFEST"
-echo "Build workflow: $BUILD_WORKFLOW"
+echo "Reader RBAC: $READER_RBAC"
 
 # Parse all YAML with duplicate-key detection. PyYAML's normal safe_load keeps
 # the last duplicate key, which can make a malformed manifest appear valid.
 PINNED_IMAGE_FILE="$WORK/pinned-image"
-python3 - "$MANIFEST" "$CONFIGMAP" "$BUILD_WORKFLOW" "$SENSOR" "$REPO_ROOT/Dockerfile" "$PINNED_IMAGE_FILE" <<'PY'
+python3 - "$MANIFEST" "$CONFIGMAP" "$READER_RBAC" "$REPO_ROOT/Dockerfile" "$PINNED_IMAGE_FILE" <<'PY'
 import json
 import re
 import sys
@@ -95,11 +100,10 @@ def load(path):
         return yaml.load(handle, Loader=StrictLoader)
 
 
-deployment_path, configmap_path, workflow_path, sensor_path, dockerfile_path, image_path = sys.argv[1:]
+deployment_path, configmap_path, rbac_path, dockerfile_path, image_path = sys.argv[1:]
 deployment = load(deployment_path)
 configmap = load(configmap_path)
-workflow = load(workflow_path)
-sensor = load(sensor_path)
+rbac_docs = list(yaml.load_all(Path(rbac_path).read_text(encoding="utf-8"), Loader=StrictLoader))
 dockerfile = Path(dockerfile_path).read_text(encoding="utf-8")
 
 assert deployment["apiVersion"] == "apps/v1"
@@ -109,6 +113,10 @@ assert deployment["spec"]["replicas"] == 1
 assert deployment["spec"]["strategy"]["type"] == "Recreate"
 
 pod = deployment["spec"]["template"]["spec"]
+# The poll reads this cluster's API server as the pod's own identity: a
+# dedicated ServiceAccount with the projected token automounted.
+assert pod["serviceAccountName"] == "argo-workflows-exporter"
+assert pod.get("automountServiceAccountToken") is not False
 containers = pod["containers"]
 assert len(containers) == 1
 container = containers[0]
@@ -126,8 +134,12 @@ config_refs = [
 assert config_refs == ["argo-workflows-exporter-config"], config_refs
 assert configmap["kind"] == "ConfigMap"
 assert configmap["metadata"]["name"] == "argo-workflows-exporter-config"
-assert json.loads(configmap["data"]["CLUSTERS_JSON"])
-assert configmap["data"]["WORKFLOW_NAMESPACE"] == "argo-workflows"
+# One cluster, polled locally: an entry with no base_url means "the cluster
+# this pod runs in". iad-ci (the previous target, with a proxied base_url)
+# was retired with Rackspace Spot; production now watches this cluster's CI.
+clusters = json.loads(configmap["data"]["CLUSTERS_JSON"])
+assert clusters == [{"name": "ardenone-cluster"}], clusters
+assert configmap["data"]["WORKFLOW_NAMESPACE"] == "ci"
 
 env = {entry["name"]: entry for entry in container.get("env", [])}
 expected_secret_refs = {
@@ -158,52 +170,28 @@ for probe_name in ("livenessProbe", "readinessProbe"):
 pull_secrets = [entry["name"] for entry in pod.get("imagePullSecrets", [])]
 assert "docker-hub-registry" in pull_secrets, pull_secrets
 
-assert workflow["kind"] == "WorkflowTemplate"
-workflow_text = Path(workflow_path).read_text(encoding="utf-8")
-assert "python -m pytest tests/ -q" in workflow_text
-templates = {template["name"]: template for template in workflow["spec"]["templates"]}
-build = templates["docker-build"]
-build_source = build["container"]["args"][0]
-assert build["metadata"]["labels"]["ci.ardenone.com/buildkit-client"] == "true"
-assert "--frontend=dockerfile.v0" in build_source
-assert '--opt filename=Dockerfile' in build_source
-assert '--opt "build-arg:VERSION={{inputs.parameters.version}}"' in build_source
-assert (
-    'type=image,name=ronaldraygun/argo-workflows-exporter:'
-    '{{inputs.parameters.version}},push=true'
-) in build_source
-assert "#{{inputs.parameters.source-sha}}" in build_source
-assert not re.search(r"argo-workflows-exporter:[^\s]+latest", workflow_text)
-
-# Loop-suppression contract, checked against the live GitOps files: the
-# resolver must author the auto-bump commit as exactly the identity the build
-# sensor excludes. When these two sides drift (they did: the template wrote
-# as "jedarden" while the sensor excluded only "Argo Workflows CI"), every
-# auto-bump push retriggered one extra build per release.
-resolve_source = templates["resolve-version"]["script"]["source"]
-dependency = sensor["spec"]["dependencies"][0]
-author_filter = next(
-    item
-    for item in dependency["filters"]["data"]
-    if item["path"] == "body.head_commit.author.name"
-)
-excluded_authors = author_filter["value"]
-assert author_filter["comparator"] == "!=", author_filter
-writeback_match = re.search(
-    r'git config user\.name "([^"]+)"', resolve_source
-)
-assert writeback_match, "resolver must set a git identity for the bump commit"
-writeback_author = writeback_match.group(1)
-assert writeback_author in excluded_authors, (
-    f"resolver writes the auto-bump as {writeback_author!r} but the sensor "
-    f"excludes only {excluded_authors!r}: every release re-triggers a build"
-)
-assert "Unable to push CI version bump after 3 attempts" in resolve_source, (
-    "resolver must fail the workflow when the bump commit never reaches main"
-)
-assert "VERSION is not a semver release" in resolve_source, (
-    "resolver must refuse non-semver VERSION values before tagging an image"
-)
+# The poll's entire Kubernetes permission is this namespaced reader grant in
+# the watched namespace: get/list on Workflows, nothing else. Pin the exact
+# least-privilege shape so neither side can silently broaden it.
+role, binding = rbac_docs
+assert role["kind"] == "Role" and binding["kind"] == "RoleBinding"
+assert role["metadata"]["namespace"] == "ci"
+assert role["rules"] == [
+    {"apiGroups": ["argoproj.io"], "resources": ["workflows"], "verbs": ["get", "list"]}
+], role["rules"]
+assert binding["metadata"]["namespace"] == "ci"
+assert binding["roleRef"] == {
+    "kind": "Role",
+    "name": "argo-workflows-exporter-reader",
+    "apiGroup": "rbac.authorization.k8s.io",
+}, binding["roleRef"]
+assert binding["subjects"] == [
+    {
+        "kind": "ServiceAccount",
+        "name": "argo-workflows-exporter",
+        "namespace": "argo-workflows-exporter",
+    }
+], binding["subjects"]
 
 assert "HEALTH_PORT=8080" in dockerfile
 assert re.search(r"^EXPOSE 8080$", dockerfile, re.MULTILINE)
@@ -212,10 +200,10 @@ assert 'CMD ["python", "-m", "src.main"]' in dockerfile
 
 print(f"ok: GitOps deployment uses pinned image {image}")
 print("ok: Deployment enforces a single writer with one replica and Recreate updates")
+print("ok: ConfigMap polls ardenone-cluster's ci namespace via the in-cluster ServiceAccount")
+print("ok: reader Role grants get/list on Workflows in ci and nothing more")
 print("ok: ConfigMap and dashboard-s3-credentials supply the required runtime environment")
 print("ok: health port 8080 and /health liveness/readiness probes are wired")
-print("ok: build WorkflowTemplate tests the checkout and publishes a semver image")
-print("ok: auto-bump author matches the build sensor exclusion, so no build loop")
 print("ok: Dockerfile exposes HEALTH_PORT and its documented health check")
 with open(image_path, "w", encoding="utf-8") as handle:
     handle.write(image)
